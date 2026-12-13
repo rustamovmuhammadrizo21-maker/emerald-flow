@@ -53,6 +53,8 @@ const SECTIONS = [
   ['data', 'Data', Database],
 ] as const;
 
+const NON_CHAT_MODEL = /(tts|embed|embedding|image|imagen|veo|audio|speech|whisper|transcri|dall-e|moderation|realtime|live|aqa|lyria)/i;
+
 function AISection() {
   const qc = useQueryClient();
   const statusQ = useQuery({ queryKey: qk.aiSettings, queryFn: aiService.status, retry: 1 });
@@ -152,7 +154,7 @@ function AISection() {
             </div>
           )}
         </Field>
-        <Field label="Model">
+        <Field label="Model" error={NON_CHAT_MODEL.test(model) ? 'This looks like an audio/image/embedding model — pick a text chat model' : undefined}>
           {(id) => (
             <div className="flex gap-2">
               <Input id={id} list="ef-models" value={model} onChange={(e) => setModel(e.target.value)} placeholder={preset?.defaultModel || 'model-name'} />
@@ -164,8 +166,9 @@ function AISection() {
                 onClick={() =>
                   run('models', async () => {
                     const r = await aiService.listModels({ provider, base_url: baseUrl.trim() || null, api_key: apiKey.trim() || undefined });
-                    setModels(r.models);
-                    toast.success(`${r.models.length} models found`);
+                    const chat = r.models.filter((m) => !NON_CHAT_MODEL.test(m));
+                    setModels(chat);
+                    toast.success(`${chat.length} chat models found`);
                   })
                 }
               >
