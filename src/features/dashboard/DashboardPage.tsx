@@ -205,7 +205,7 @@ export default function DashboardPage() {
         </Card>
       </div>
 
-      <div className="grid gap-5 lg:grid-cols-3">
+      <div className="grid items-start gap-5 lg:grid-cols-3">
         <Card className="lg:col-span-2">
           <CardHeader title="Weekly productivity" subtitle="Habit completion rate for the last 7 days" />
           <div className="h-[220px] px-2 pb-3 pt-2">
