@@ -4,6 +4,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { ChevronsLeft, ChevronsRight, LogOut, Menu as MenuIcon, Timer, X } from 'lucide-react';
 import { Logo, ErrorBoundary, PageLoader } from '@/components/shared';
 import { NAV } from '@/routes/nav';
+import { OwnerLink } from '@/components/shared/OwnerLink';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/features/auth/AuthProvider';
 import { useProfile, useSettings } from '@/hooks/queries';
@@ -95,6 +96,7 @@ function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle: () => 
       </nav>
       <FocusPill collapsed={collapsed} />
       <div className="border-t border-line p-3">
+        <OwnerLink collapsed={collapsed} className="mb-2 flex w-full py-2" />
         <div className={cn('flex items-center gap-2.5 rounded-lg p-1.5', collapsed && 'flex-col')}>
           <NavLink to="/settings" className="flex min-w-0 flex-1 items-center gap-2.5" title="Profile settings">
             <Avatar name={name} url={profile?.avatar_url} />
@@ -182,7 +184,8 @@ function MobileChrome() {
                   </NavLink>
                 ))}
               </div>
-              <button onClick={() => void signOut()} className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl py-3 text-sm text-muted hover:bg-mint-light">
+              <OwnerLink className="mt-3 flex w-full justify-center py-2.5 text-sm" />
+              <button onClick={() => void signOut()} className="mt-2 flex w-full items-center justify-center gap-2 rounded-xl py-3 text-sm text-muted hover:bg-mint-light">
                 <LogOut className="size-4" /> Log out
               </button>
             </motion.nav>

@@ -8,6 +8,7 @@ import { supabase } from '@/lib/supabase';
 import { Button } from '@/components/ui/button';
 import { Field, Input } from '@/components/ui/form';
 import { Logo } from '@/components/shared';
+import { OwnerLink } from '@/components/shared/OwnerLink';
 import { ParticleBackground } from '@/components/layout/ParticleBackground';
 import { errorMessage } from '@/lib/utils';
 
@@ -165,6 +166,9 @@ export default function AuthPage({ mode }: { mode: Mode }) {
               </>
             )}
           </p>
+          <div className="mt-5 flex justify-center">
+            <OwnerLink />
+          </div>
         </div>
       </section>
     </div>
