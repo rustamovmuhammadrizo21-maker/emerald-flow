@@ -80,7 +80,9 @@ npm run build             # type-check + production build (+ service worker)
 
 ## AI assistant
 
-**Configure:** go to Settings → AI configuration, pick a provider (OpenAI, Anthropic, Google Gemini, OpenRouter, Groq, DeepSeek, Mistral, or any OpenAI-compatible endpoint), paste your API key, choose a model (the *Load* button lists your models), then press **Save** and **Test connection**.
+**App-wide key (recommended, like a portfolio site):** add one secret in Supabase → Edge Functions → Secrets: `GEMINI_API_KEY` (or `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`). Every user can then use the assistant with no setup. The best text-chat model is picked automatically; you can pin one with `AI_DEFAULT_MODEL`.
+
+**Per-user key (optional):** go to Settings → AI configuration → *Use your own API key*, pick a provider (OpenAI, Anthropic, Google Gemini, OpenRouter, Groq, DeepSeek, Mistral, or any OpenAI-compatible endpoint), paste your API key, choose a model (the *Load* button lists your models), then press **Save** and **Test connection**.
 
 **Security model**
 

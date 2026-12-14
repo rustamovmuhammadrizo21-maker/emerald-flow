@@ -103,8 +103,23 @@ function AISection() {
     );
 
   const connected = s?.last_test_ok === true;
+  const server = statusQ.data?.server ?? null;
+  const usingOwnKey = !!s?.api_key_hint;
   return (
     <div className="space-y-4">
+      {server && (
+        <div className="flex items-start gap-3 rounded-xl border border-emerald/25 bg-mint-light p-4">
+          <CheckCircle2 className="mt-0.5 size-5 shrink-0 text-emerald" />
+          <div className="text-sm">
+            <p className="font-semibold text-emerald-dark dark:text-emerald">AI is ready — no setup needed</p>
+            <p className="mt-0.5 text-[13px] text-muted">
+              The assistant is powered for everyone by {server.label} · <span className="font-medium text-ink">{server.model}</span>, configured securely on the server.
+              {usingOwnKey && ' You are currently using your own key instead — remove it below to use the shared one.'}
+            </p>
+          </div>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-bg p-3">
         <div className="flex items-center gap-2 text-sm">
           {s?.last_test_ok == null ? (
@@ -115,9 +130,23 @@ function AISection() {
             <Badge tone="danger"><XCircle className="size-3" /> Connection failed</Badge>
           )}
           <span className="text-[12px] text-muted">
-            {s?.api_key_hint ? `Key ${s.api_key_hint}` : statusQ.data?.server_key_available ? 'Using server key' : 'No key saved'}
+            {usingOwnKey ? `Your key ${s?.api_key_hint}` : server ? 'Shared server key' : 'No key configured'}
             {s?.last_tested_at && ` · tested ${formatIso(s.last_tested_at.slice(0, 10), 'MMM d')}`}
           </span>
+          <Button
+            size="sm"
+            variant="ghost"
+            loading={busy === 'test'}
+            onClick={() =>
+              run('test', async () => {
+                const r = await aiService.testConnection();
+                qc.setQueryData(qk.aiSettings, { ...statusQ.data!, settings: r.settings });
+                (r.ok ? toast.success : toast.error)(r.message);
+              })
+            }
+          >
+            Test
+          </Button>
         </div>
         <div className="flex items-center gap-2 text-sm">
           Assistant enabled
@@ -126,6 +155,12 @@ function AISection() {
       </div>
       {s?.last_test_message && <p className={cn('text-[12px]', connected ? 'text-emerald' : 'text-danger')}>{s.last_test_message}</p>}
 
+      <details className="group rounded-xl border border-line" open={!server || usingOwnKey}>
+        <summary className="cursor-pointer list-none px-4 py-3 text-sm font-medium marker:hidden">
+          {server ? 'Use your own API key instead (optional)' : 'Connect an AI provider'}
+          <span className="ml-1 text-muted group-open:hidden">›</span>
+        </summary>
+        <div className="space-y-4 border-t border-line p-4">
       <div className="grid gap-4 sm:grid-cols-2">
         <Field label="Provider">
           {(id) => (
@@ -181,21 +216,10 @@ function AISection() {
 
       <div className="flex flex-wrap gap-2">
         <Button onClick={() => save()} loading={busy === 'save'}>Save configuration</Button>
-        <Button
-          variant="secondary"
-          loading={busy === 'test'}
-          onClick={() =>
-            run('test', async () => {
-              const r = await aiService.testConnection();
-              qc.setQueryData(qk.aiSettings, { ...statusQ.data!, settings: r.settings });
-              (r.ok ? toast.success : toast.error)(r.message);
-            })
-          }
-        >
-          Test connection
-        </Button>
         {s?.api_key_hint && <Button variant="danger-ghost" onClick={() => save({ clear_key: true })}>Remove key</Button>}
       </div>
+        </div>
+      </details>
       <p className="text-[12px] leading-relaxed text-muted">
         Your key is sent once over HTTPS to a Supabase Edge Function, encrypted with AES-256-GCM and stored server-side. It is never returned to the browser, stored in local storage, or written to logs. Save before testing.
       </p>
@@ -377,7 +401,7 @@ export default function SettingsPage() {
             </form>
           </Section>
 
-          <Section id="ai" icon={<Bot />} title="AI configuration" description="Connect your own AI provider. Works with OpenAI, Anthropic, Gemini, OpenRouter, Groq, DeepSeek, Mistral or any OpenAI-compatible API.">
+          <Section id="ai" icon={<Bot />} title="AI configuration" description="The assistant works out of the box with the app's shared AI key. Optionally use your own provider: OpenAI, Anthropic, Gemini, OpenRouter, Groq, DeepSeek, Mistral or any OpenAI-compatible API.">
             <AISection />
           </Section>
 

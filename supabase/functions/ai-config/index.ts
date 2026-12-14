@@ -10,7 +10,7 @@
  */
 import { authenticate, corsHeaders, errorResponse, HttpError, json } from '../_shared/http.ts';
 import { encryptSecret, decryptSecret, keyHint, redact } from '../_shared/crypto.ts';
-import { listModels, PRESETS, resolveProvider, testConnection, validateBaseUrl } from '../_shared/providers.ts';
+import { listModels, NON_CHAT_MODEL, PRESETS, resolveProvider, serverProvider, testConnection, validateBaseUrl } from '../_shared/providers.ts';
 
 const PUBLIC_COLS = 'provider,base_url,model,api_key_hint,enabled,last_tested_at,last_test_ok,last_test_message,updated_at';
 
@@ -30,7 +30,13 @@ Deno.serve(async (req) => {
       case 'status': {
         await ensureRow();
         const { data } = await admin.from('ai_provider_settings').select(PUBLIC_COLS).eq('user_id', userId).single();
-        return json({ settings: data, server_key_available: !!Deno.env.get('AI_DEFAULT_API_KEY'), presets: PRESETS });
+        const server = await serverProvider().catch(() => null);
+        return json({
+          settings: data,
+          server_key_available: !!server,
+          server: server ? { provider: server.provider, label: PRESETS[server.provider]?.label ?? server.provider, model: server.model } : null,
+          presets: PRESETS,
+        });
       }
 
       case 'save': {
@@ -92,13 +98,16 @@ Deno.serve(async (req) => {
         const preset = PRESETS[provider] ?? PRESETS.custom;
         let apiKey = typeof body.api_key === 'string' && body.api_key.trim() ? body.api_key.trim() : null;
         if (!apiKey && row?.api_key_encrypted && (row.provider === provider)) apiKey = await decryptSecret(row.api_key_encrypted);
-        if (!apiKey && Deno.env.get('AI_DEFAULT_API_KEY') && (Deno.env.get('AI_DEFAULT_PROVIDER') ?? 'openai') === provider) apiKey = Deno.env.get('AI_DEFAULT_API_KEY')!;
+        if (!apiKey) {
+          const server = await serverProvider().catch(() => null);
+          if (server && server.provider === provider) apiKey = server.apiKey;
+        }
         if (!apiKey) throw new HttpError(400, 'Enter an API key first');
         secretForRedaction = apiKey;
         const baseUrl = validateBaseUrl(String(body.base_url || row?.base_url || preset.baseUrl));
         try {
           const models = await listModels({ provider, protocol: preset.protocol, baseUrl, apiKey, source: 'user' });
-          return json({ models });
+          return json({ models: models.filter((m) => !NON_CHAT_MODEL.test(m)) });
         } catch (e) {
           throw new HttpError(400, redact((e as Error).message, apiKey));
         }

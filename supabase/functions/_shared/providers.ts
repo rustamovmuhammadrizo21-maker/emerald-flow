@@ -65,23 +65,67 @@ export async function resolveProvider(admin: SupabaseClient, userId: string): Pr
     };
   }
 
-  const envKey = Deno.env.get('AI_DEFAULT_API_KEY');
-  if (envKey && row?.enabled) {
-    const p = Deno.env.get('AI_DEFAULT_PROVIDER') ?? 'openai';
-    const preset = PRESETS[p] ?? PRESETS.custom;
-    return {
-      enabled: true,
-      config: {
-        provider: p,
-        protocol: preset.protocol,
-        baseUrl: validateBaseUrl(Deno.env.get('AI_DEFAULT_BASE_URL') || preset.baseUrl),
-        model: row?.model || Deno.env.get('AI_DEFAULT_MODEL') || preset.defaultModel,
-        apiKey: envKey,
-        source: 'server',
-      },
-    };
+  const server = await serverProvider();
+  if (server) return { enabled: true, config: server };
+  return { config: null, enabled: !!row?.enabled, reason: 'No AI provider is connected yet. The app owner needs to set GEMINI_API_KEY in Supabase → Edge Functions → Secrets (or add your own key in Settings → AI configuration).' };
+}
+
+/* ---------------------------------------------------------------------------
+ * App-wide (server) provider — configured once in Supabase Secrets, used by everyone
+ *   GEMINI_API_KEY | OPENAI_API_KEY | ANTHROPIC_API_KEY | AI_DEFAULT_API_KEY (+ AI_DEFAULT_PROVIDER)
+ *   Optional: AI_DEFAULT_MODEL, AI_DEFAULT_BASE_URL
+ * ------------------------------------------------------------------------ */
+export const NON_CHAT_MODEL = /(tts|embed|embedding|image|imagen|veo|audio|speech|whisper|transcri|dall-e|moderation|realtime|live|aqa|lyria|vision-only|computer-use)/i;
+
+function serverKey(): { provider: string; apiKey: string } | null {
+  const explicit = Deno.env.get('AI_DEFAULT_API_KEY');
+  if (explicit) return { provider: Deno.env.get('AI_DEFAULT_PROVIDER') ?? 'gemini', apiKey: explicit };
+  for (const [env, provider] of [['GEMINI_API_KEY', 'gemini'], ['OPENAI_API_KEY', 'openai'], ['ANTHROPIC_API_KEY', 'anthropic']] as const) {
+    const k = Deno.env.get(env);
+    if (k) return { provider, apiKey: k };
   }
-  return { config: null, enabled: !!row?.enabled, reason: 'No AI provider is connected yet. Add your API key in Settings → AI configuration.' };
+  return null;
+}
+
+let pickedModel: { key: string; model: string; at: number } | null = null;
+
+/** Choose the best text-chat model the key can use, preferring a stable "flash" model for Gemini. */
+async function autoPickModel(cfg: Omit<ProviderConfig, 'model'>): Promise<string> {
+  const cacheKey = `${cfg.provider}|${cfg.baseUrl}`;
+  if (pickedModel && pickedModel.key === cacheKey && Date.now() - pickedModel.at < 6 * 3600_000) return pickedModel.model;
+  const preset = PRESETS[cfg.provider] ?? PRESETS.custom;
+  let model = preset.defaultModel;
+  try {
+    const ids = (await listModels(cfg)).filter((m) => !NON_CHAT_MODEL.test(m));
+    const version = (m: string) => Number((m.match(/(\d+(?:\.\d+)?)/) ?? [])[1] ?? 0);
+    const score = (m: string) => {
+      let sc = version(m) * 10;
+      if (cfg.provider === 'gemini') {
+        if (/flash/.test(m)) sc += 50;
+        if (/lite/.test(m)) sc -= 8;
+        if (/pro/.test(m)) sc -= 20; // slower / pricier for chat
+      }
+      if (/(preview|exp|experimental|thinking)/.test(m)) sc -= 30;
+      if (/\d{3,}$|-\d{2}-\d{2}/.test(m)) sc -= 2; // dated snapshot: prefer the alias
+      return sc;
+    };
+    if (ids.includes(preset.defaultModel)) model = preset.defaultModel;
+    if (ids.length) model = [...ids].sort((a, b) => score(b) - score(a))[0];
+  } catch (e) {
+    console.error('[ai] model auto-pick failed:', redact((e as Error).message, cfg.apiKey));
+  }
+  pickedModel = { key: cacheKey, model, at: Date.now() };
+  return model;
+}
+
+export async function serverProvider(): Promise<ProviderConfig | null> {
+  const k = serverKey();
+  if (!k) return null;
+  const preset = PRESETS[k.provider] ?? PRESETS.custom;
+  const baseUrl = validateBaseUrl(Deno.env.get('AI_DEFAULT_BASE_URL') || preset.baseUrl);
+  const base = { provider: k.provider, protocol: preset.protocol, baseUrl, apiKey: k.apiKey, source: 'server' as const };
+  const model = Deno.env.get('AI_DEFAULT_MODEL') || (await autoPickModel(base));
+  return { ...base, model };
 }
 
 /* ---------------------------------------------------------------------------

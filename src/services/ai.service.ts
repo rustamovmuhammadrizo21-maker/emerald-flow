@@ -27,6 +27,7 @@ async function callFunction<T>(name: string, body: unknown): Promise<T> {
 export interface AIStatus {
   settings: AIProviderSettings;
   server_key_available: boolean;
+  server: { provider: string; label: string; model: string } | null;
   presets: Record<string, { label: string; protocol: string; baseUrl: string; defaultModel: string }>;
 }
 
