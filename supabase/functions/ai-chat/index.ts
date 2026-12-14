@@ -114,7 +114,7 @@ Deno.serve(async (req) => {
 
         const msgs: ChatMsg[] = (history ?? [])
           .reverse()
-          .filter((m: any) => (m.role === 'user' || m.role === 'assistant') && m.content)
+          .filter((m: any) => (m.role === 'user' || m.role === 'assistant') && m.content && !m.metadata?.error)
           .map((m: any) => ({ role: m.role, content: m.content }));
         msgs.push({ role: 'user', content: body.message });
 

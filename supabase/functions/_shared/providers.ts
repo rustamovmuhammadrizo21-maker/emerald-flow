@@ -195,7 +195,8 @@ async function failIfBad(res: Response, cfg: ProviderConfig) {
   const text = await res.text().catch(() => '');
   let msg = text;
   try {
-    const j = JSON.parse(text);
+    let j = JSON.parse(text);
+    if (Array.isArray(j)) j = j[0];
     msg = j?.error?.message ?? j?.error ?? j?.message ?? text;
     if (typeof msg !== 'string') msg = JSON.stringify(msg);
   } catch {
