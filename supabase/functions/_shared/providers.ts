@@ -143,6 +143,8 @@ export interface ToolCall {
   name: string;
   args: Record<string, unknown>;
   rawArgs: string;
+  /** Provider-specific data that must be echoed back (e.g. Gemini's extra_content.google.thought_signature). */
+  extra?: Record<string, unknown>;
 }
 export type ChatMsg =
   | { role: 'user'; content: string }
@@ -208,7 +210,7 @@ async function failIfBad(res: Response, cfg: ProviderConfig) {
 /* ---------------------------------------------------------------------------
  * OpenAI-compatible
  * ------------------------------------------------------------------------ */
-function toOpenAI(system: string, msgs: ChatMsg[]) {
+function toOpenAI(system: string, msgs: ChatMsg[], provider: string) {
   const out: any[] = [{ role: 'system', content: system }];
   for (const m of msgs) {
     if (m.role === 'user') out.push({ role: 'user', content: m.content });
@@ -216,7 +218,21 @@ function toOpenAI(system: string, msgs: ChatMsg[]) {
       out.push({
         role: 'assistant',
         content: m.content || (m.toolCalls?.length ? null : ''),
-        ...(m.toolCalls?.length ? { tool_calls: m.toolCalls.map((c) => ({ id: c.id, type: 'function', function: { name: c.name, arguments: c.rawArgs || JSON.stringify(c.args) } })) } : {}),
+        ...(m.toolCalls?.length
+          ? {
+              tool_calls: m.toolCalls.map((c, i) => ({
+                id: c.id,
+                type: 'function',
+                function: { name: c.name, arguments: c.rawArgs || JSON.stringify(c.args) },
+                // Gemini 3+ requires its thought signature to be echoed back on the first call of a turn.
+                ...(c.extra
+                  ? { extra_content: c.extra }
+                  : provider === 'gemini' && i === 0
+                    ? { extra_content: { google: { thought_signature: 'skip_thought_signature_validator' } } }
+                    : {}),
+              })),
+            }
+          : {}),
       });
     else out.push({ role: 'tool', tool_call_id: m.toolCallId, content: m.content });
   }
@@ -234,7 +250,7 @@ async function* streamOpenAI(cfg: ProviderConfig, system: string, msgs: ChatMsg[
     },
     body: JSON.stringify({
       model: cfg.model,
-      messages: toOpenAI(system, msgs),
+      messages: toOpenAI(system, msgs, cfg.provider),
       tools: tools.map((t) => ({ type: 'function', function: t })),
       tool_choice: 'auto',
       stream: true,
@@ -242,7 +258,8 @@ async function* streamOpenAI(cfg: ProviderConfig, system: string, msgs: ChatMsg[
     }),
   });
   await failIfBad(res, cfg);
-  const calls = new Map<number, { id: string; name: string; args: string }>();
+  const calls = new Map<number, { id: string; name: string; args: string; extra?: Record<string, unknown> }>();
+  let deltaExtra: Record<string, unknown> | undefined;
   let stop = 'stop';
   for await (const data of sseData(res)) {
     if (data === '[DONE]') break;
@@ -256,10 +273,12 @@ async function* streamOpenAI(cfg: ProviderConfig, system: string, msgs: ChatMsg[
     const choice = j.choices?.[0];
     if (!choice) continue;
     const delta = choice.delta ?? {};
+    if (delta.extra_content && !deltaExtra) deltaExtra = delta.extra_content;
     if (typeof delta.content === 'string' && delta.content) yield { type: 'text', delta: delta.content };
     for (const tc of delta.tool_calls ?? []) {
       const i = tc.index ?? 0;
       const cur = calls.get(i) ?? { id: '', name: '', args: '' };
+      if (tc.extra_content) cur.extra = tc.extra_content;
       if (tc.id) cur.id = tc.id;
       if (tc.function?.name) cur.name += tc.function.name;
       if (tc.function?.arguments) cur.args += tc.function.arguments;
@@ -267,9 +286,11 @@ async function* streamOpenAI(cfg: ProviderConfig, system: string, msgs: ChatMsg[
     }
     if (choice.finish_reason) stop = choice.finish_reason;
   }
-  for (const [i, c] of [...calls.entries()].sort((a, b) => a[0] - b[0])) {
+  const ordered = [...calls.entries()].sort((a, b) => a[0] - b[0]);
+  if (deltaExtra && ordered.length && !ordered[0][1].extra) ordered[0][1].extra = deltaExtra;
+  for (const [i, c] of ordered) {
     if (!c.name) continue;
-    yield { type: 'tool_call', call: { id: c.id || `call_${i}_${crypto.randomUUID().slice(0, 8)}`, name: c.name, args: parseArgs(c.args), rawArgs: c.args } };
+    yield { type: 'tool_call', call: { id: c.id || `call_${i}_${crypto.randomUUID().slice(0, 8)}`, name: c.name, args: parseArgs(c.args), rawArgs: c.args, ...(c.extra ? { extra: c.extra } : {}) } };
   }
   yield { type: 'done', stopReason: stop };
 }
