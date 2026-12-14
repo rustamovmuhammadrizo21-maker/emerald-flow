@@ -15,6 +15,8 @@ import { TaskItem, useTaskToggle } from '@/features/tasks/TaskItem';
 import { cn, formatDuration, formatIso, greeting, pct } from '@/lib/utils';
 import { useAuth } from '@/features/auth/AuthProvider';
 
+import { QuoteCard } from './QuoteCard';
+
 const WeekChart = lazy(() => import('./WeekChart'));
 
 const MESSAGES = [
@@ -98,6 +100,8 @@ export default function DashboardPage() {
           <Button variant="soft" size="sm" asChild><Link to="/assistant"><Bot /> Ask AI</Link></Button>
         </div>
       </section>
+
+      <QuoteCard today={today} />
 
       {error && <Card><ErrorState error={error} onRetry={refetch} /></Card>}
 
