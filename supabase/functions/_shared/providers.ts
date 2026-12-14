@@ -67,7 +67,7 @@ export async function resolveProvider(admin: SupabaseClient, userId: string): Pr
     };
   }
 
-  const server = await serverProvider();
+  const server = await serverProvider(admin);
   if (server) return { enabled: true, config: server };
   return { config: null, enabled: !!row?.enabled, reason: 'No AI provider is connected yet. The app owner needs to set GEMINI_API_KEY in Supabase → Edge Functions → Secrets (or add your own key in Settings → AI configuration).' };
 }
@@ -123,7 +123,7 @@ async function autoPickModels(cfg: Omit<ProviderConfig, 'model'>): Promise<strin
   return models;
 }
 
-export async function serverProvider(): Promise<ProviderConfig | null> {
+export async function serverProvider(admin?: SupabaseClient): Promise<ProviderConfig | null> {
   const k = serverKey();
   if (!k) return null;
   const preset = PRESETS[k.provider] ?? PRESETS.custom;
@@ -131,8 +131,24 @@ export async function serverProvider(): Promise<ProviderConfig | null> {
   const base = { provider: k.provider, protocol: preset.protocol, baseUrl, apiKey: k.apiKey, source: 'server' as const };
   const pinned = Deno.env.get('AI_DEFAULT_MODEL');
   const ranked = await autoPickModels(base);
-  const model = pinned || ranked[0];
-  return { ...base, model, fallbacks: ranked.filter((m) => m !== model).slice(0, 5) };
+  // Models that were overloaded a moment ago (seen by any request) go to the back of the queue.
+  const busy = admin ? await busyModels(admin) : new Set<string>();
+  const ordered = [...ranked.filter((m) => !busy.has(m)), ...ranked.filter((m) => busy.has(m))];
+  const model = pinned || ordered[0];
+  return { ...base, model, fallbacks: ordered.filter((m) => m !== model).slice(0, 5) };
+}
+
+/** Shared (database) memory of models that recently returned 429/503 or went silent. */
+const BUSY_COOLDOWN_MS = 10 * 60_000;
+async function busyModels(admin: SupabaseClient): Promise<Set<string>> {
+  const { data } = await admin.from('ai_model_health').select('model').gt('busy_until', new Date().toISOString());
+  return new Set((data ?? []).map((r: { model: string }) => r.model));
+}
+export async function markModelBusy(admin: SupabaseClient, model: string, reason: string) {
+  await admin
+    .from('ai_model_health')
+    .upsert({ model, reason, busy_until: new Date(Date.now() + BUSY_COOLDOWN_MS).toISOString(), updated_at: new Date().toISOString() })
+    .then(() => undefined, () => undefined);
 }
 
 /* ---------------------------------------------------------------------------
@@ -411,19 +427,40 @@ function geminiHeaders(cfg: Pick<ProviderConfig, 'apiKey'>) {
   return { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey };
 }
 
+/**
+ * Gemini 2.5+/3.x models "think" before answering, which can add 10s+ per
+ * tool round. For a chat assistant a light amount of thinking is plenty.
+ * Returns null for models where we don't know the right knob.
+ */
+export function geminiThinking(model: string): Record<string, unknown> | null {
+  const m = model.toLowerCase();
+  if (/gemini-([3-9]|\d{2,})(\.\d+)?-/.test(m)) return { thinkingLevel: 'low' };
+  if (/gemini-2\.5-flash/.test(m)) return { thinkingBudget: 0 };
+  if (/gemini-2\.5-pro/.test(m)) return { thinkingBudget: 128 };
+  return null;
+}
+
 async function* streamGemini(cfg: ProviderConfig, system: string, msgs: ChatMsg[], tools: ToolSpec[], signal?: AbortSignal): AsyncGenerator<StreamEvent> {
-  const res = await fetch(`${geminiBase(cfg.baseUrl)}/models/${encodeURIComponent(cfg.model)}:streamGenerateContent?alt=sse`, {
-    method: 'POST',
-    signal,
-    headers: geminiHeaders(cfg),
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: system }] },
-      contents: toGemini(msgs),
-      tools: [{ functionDeclarations: tools.map((t) => ({ name: t.name, description: t.description, parametersJsonSchema: t.parameters })) }],
-      toolConfig: { functionCallingConfig: { mode: 'AUTO' } },
-      generationConfig: { temperature: 0.4 },
-    }),
-  });
+  const request = (thinking: Record<string, unknown> | null) =>
+    fetch(`${geminiBase(cfg.baseUrl)}/models/${encodeURIComponent(cfg.model)}:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      signal,
+      headers: geminiHeaders(cfg),
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: system }] },
+        contents: toGemini(msgs),
+        tools: [{ functionDeclarations: tools.map((t) => ({ name: t.name, description: t.description, parametersJsonSchema: t.parameters })) }],
+        toolConfig: { functionCallingConfig: { mode: 'AUTO' } },
+        generationConfig: { temperature: 0.4, ...(thinking ? { thinkingConfig: thinking } : {}) },
+      }),
+    });
+  const thinking = geminiThinking(cfg.model);
+  let res = await request(thinking);
+  if (!res.ok && res.status === 400 && thinking) {
+    // Model doesn't accept this thinking setting — retry once without it.
+    const text = await res.text().catch(() => '');
+    res = /think/i.test(text) ? await request(null) : new Response(text, { status: res.status });
+  }
   await failIfBad(res, cfg);
   const calls: ToolCall[] = [];
   let stop = 'STOP';

@@ -11,12 +11,14 @@
  * executed later by ai-actions after the user confirms in the UI.
  */
 import { authenticate, corsHeaders, errorResponse, HttpError, json } from '../_shared/http.ts';
-import { isRetryable, resolveProvider, streamChat, type ChatMsg, type ToolCall } from '../_shared/providers.ts';
+import { isRetryable, markModelBusy, resolveProvider, streamChat, type ChatMsg, type ToolCall } from '../_shared/providers.ts';
 import { buildPreview, DESTRUCTIVE_TOOLS, pageContext, READ_TOOLS, runReadTool, TOOL_SPECS, validateArgs, type ToolCtx } from '../_shared/tools.ts';
 import { todayInTz, timeInTz } from '../_shared/stats-core.ts';
 import { redact } from '../_shared/crypto.ts';
 
 const MAX_ROUNDS = 6;
+const FIRST_EVENT_MS = 12_000; // max wait for the model's first output in a round
+const ROUND_MAX_MS = 90_000; // hard cap for one streamed round
 const LANGS: Record<string, string> = { en: 'English', uz: 'Uzbek', ru: 'Russian', tr: 'Turkish', es: 'Spanish', de: 'German', fr: 'French' };
 
 function systemPrompt(o: { today: string; time: string; tz: string; weekStart: number; page: string; context: string; name: string; language: string }) {
@@ -57,9 +59,21 @@ Deno.serve(async (req) => {
   const page = typeof body.context_page === 'string' ? body.context_page.slice(0, 30) : 'dashboard';
 
   const stream = new ReadableStream({
-    async start(controller) {
+    start(controller) {
+      const work = (async () => {
+      const startedAt = Date.now();
       const enc = new TextEncoder();
-      const send = (e: unknown) => controller.enqueue(enc.encode(`data: ${JSON.stringify(e)}\n\n`));
+      // If the browser disconnects (tab closed, page navigated) we keep going so
+      // the answer is still saved and shows up when the user comes back.
+      let clientGone = false;
+      const send = (e: unknown) => {
+        if (clientGone) return;
+        try {
+          controller.enqueue(enc.encode(`data: ${JSON.stringify(e)}\n\n`));
+        } catch {
+          clientGone = true;
+        }
+      };
       let conversationId: string | null = body.conversation_id ?? null;
       let assistantText = '';
       let apiKey: string | null = null;
@@ -111,6 +125,7 @@ Deno.serve(async (req) => {
         }
         const cfg = provider.config;
         apiKey = cfg.apiKey;
+        console.log(`[ai-chat] setup ${Date.now() - startedAt}ms, model ${cfg.model} (${cfg.source}), fallbacks ${cfg.fallbacks?.join(',') || '-'}`);
 
         const msgs: ChatMsg[] = (history ?? [])
           .reverse()
@@ -132,23 +147,39 @@ Deno.serve(async (req) => {
         for (let round = 0; round < MAX_ROUNDS; round++) {
           const calls: ToolCall[] = [];
           let roundText = '';
-          // Stream one model turn; if the model is overloaded before it produced anything, fall back to the next model.
+          // Stream one model turn. If the model is overloaded or silent for too long before it
+          // produced anything, fall back to the next model instead of hanging.
           for (;;) {
+            const ac = new AbortController();
+            let timer = setTimeout(() => ac.abort(), FIRST_EVENT_MS);
+            const t0 = Date.now();
+            let first = 0;
             try {
-              for await (const ev of streamChat(cfg, system, msgs, TOOL_SPECS, req.signal)) {
+              for await (const ev of streamChat(cfg, system, msgs, TOOL_SPECS, ac.signal)) {
+                if (!first) {
+                  first = Date.now() - t0;
+                  clearTimeout(timer);
+                  timer = setTimeout(() => ac.abort(), ROUND_MAX_MS);
+                }
                 if (ev.type === 'text') {
                   roundText += ev.delta;
                   assistantText += ev.delta;
                   send({ type: 'text', delta: ev.delta });
                 } else if (ev.type === 'tool_call') calls.push(ev.call);
               }
+              clearTimeout(timer);
+              console.log(`[ai-chat] round ${round} ${cfg.model}: first event ${first}ms, total ${Date.now() - t0}ms, tool calls ${calls.length}`);
               break;
             } catch (e) {
-              if (!roundText && !calls.length && isRetryable(e) && cfg.fallbacks?.length) {
-                console.warn(`[ai-chat] ${cfg.model} unavailable (${(e as any).status}), trying ${cfg.fallbacks[0]}`);
+              clearTimeout(timer);
+              const timedOut = ac.signal.aborted;
+              if (!roundText && !calls.length && (timedOut || isRetryable(e)) && cfg.fallbacks?.length) {
+                void markModelBusy(admin, cfg.model, timedOut ? 'silent' : String((e as any).status));
+                console.warn(`[ai-chat] ${cfg.model} ${timedOut ? `silent for ${Date.now() - t0}ms` : `unavailable (${(e as any).status})`}, trying ${cfg.fallbacks[0]}`);
                 cfg.model = cfg.fallbacks.shift()!;
                 continue;
               }
+              if (timedOut) throw new Error('The AI provider is taking too long to respond right now. Please try again in a moment.');
               throw e;
             }
           }
@@ -222,6 +253,7 @@ Deno.serve(async (req) => {
           })
           .select('id')
           .single();
+        console.log(`[ai-chat] done in ${Date.now() - startedAt}ms${clientGone ? ' (client had disconnected, answer saved)' : ''}`);
         send({ type: 'done', message_id: saved?.id, conversation_id: conversationId });
       } catch (e) {
         const msg = e instanceof HttpError ? e.message : redact((e as Error)?.message ?? 'Unexpected error', apiKey);
@@ -246,6 +278,9 @@ Deno.serve(async (req) => {
           /* already closed */
         }
       }
+      })();
+      // Keep the worker alive until the answer is saved, even if the client left.
+      (globalThis as { EdgeRuntime?: { waitUntil(p: Promise<unknown>): void } }).EdgeRuntime?.waitUntil(work);
     },
   });
 

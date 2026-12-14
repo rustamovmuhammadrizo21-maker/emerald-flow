@@ -114,8 +114,8 @@ export default function App() {
                       <Route path="goals" element={<GoalsPage />} />
                       <Route path="focus" element={<FocusPage />} />
                       <Route path="journal" element={<JournalPage />} />
-                      <Route path="assistant" element={<AssistantPage />} />
-                      <Route path="assistant/:conversationId" element={<AssistantPage />} />
+                      {/* One optional-param route: creating a conversation must not remount the page (that aborted the stream). */}
+                      <Route path="assistant/:conversationId?" element={<AssistantPage />} />
                       <Route path="settings" element={<SettingsPage />} />
                     </Route>
                     <Route path="*" element={<Navigate to="/" replace />} />
