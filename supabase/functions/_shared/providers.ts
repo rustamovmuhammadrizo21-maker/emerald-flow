@@ -10,12 +10,12 @@ import { redact } from './crypto.ts';
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2.120.0';
 import { decryptSecret } from './crypto.ts';
 
-export type Protocol = 'openai' | 'anthropic';
+export type Protocol = 'openai' | 'anthropic' | 'gemini';
 
 export const PRESETS: Record<string, { label: string; protocol: Protocol; baseUrl: string; defaultModel: string }> = {
   openai: { label: 'OpenAI', protocol: 'openai', baseUrl: 'https://api.openai.com/v1', defaultModel: 'gpt-4o-mini' },
   anthropic: { label: 'Anthropic', protocol: 'anthropic', baseUrl: 'https://api.anthropic.com/v1', defaultModel: 'claude-haiku-5-5' },
-  gemini: { label: 'Google Gemini', protocol: 'openai', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', defaultModel: 'gemini-2.5-flash' },
+  gemini: { label: 'Google Gemini', protocol: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', defaultModel: 'gemini-flash-latest' },
   openrouter: { label: 'OpenRouter', protocol: 'openai', baseUrl: 'https://openrouter.ai/api/v1', defaultModel: 'openai/gpt-4o-mini' },
   groq: { label: 'Groq', protocol: 'openai', baseUrl: 'https://api.groq.com/openai/v1', defaultModel: 'llama-3.3-70b-versatile' },
   deepseek: { label: 'DeepSeek', protocol: 'openai', baseUrl: 'https://api.deepseek.com/v1', defaultModel: 'deepseek-chat' },
@@ -366,6 +366,100 @@ async function* streamAnthropic(cfg: ProviderConfig, system: string, msgs: ChatM
   yield { type: 'done', stopReason: stop };
 }
 
+/* ---------------------------------------------------------------------------
+ * Google Gemini — native API (generateContent). Used instead of Gemini's
+ * OpenAI-compatible endpoint, which rejects multi-step tool calls on newer models.
+ * Thought signatures are captured from functionCall parts and echoed back verbatim.
+ * ------------------------------------------------------------------------ */
+const GEMINI_SKIP_SIGNATURE = 'skip_thought_signature_validator';
+
+function geminiBase(url: string) {
+  return url.replace(/\/openai\/?$/, '');
+}
+
+function toGemini(msgs: ChatMsg[]) {
+  const contents: any[] = [];
+  for (const m of msgs) {
+    if (m.role === 'user') contents.push({ role: 'user', parts: [{ text: m.content }] });
+    else if (m.role === 'assistant') {
+      const parts: any[] = [];
+      if (m.content) parts.push({ text: m.content });
+      (m.toolCalls ?? []).forEach((c, i) => {
+        const sig = (c.extra as any)?.thoughtSignature as string | undefined;
+        parts.push({ functionCall: { name: c.name, args: c.args }, ...(sig ? { thoughtSignature: sig } : i === 0 ? { thoughtSignature: GEMINI_SKIP_SIGNATURE } : {}) });
+      });
+      contents.push({ role: 'model', parts: parts.length ? parts : [{ text: '…' }] });
+    } else {
+      let response: any;
+      try {
+        const v = JSON.parse(m.content);
+        response = v && typeof v === 'object' && !Array.isArray(v) ? v : { result: v };
+      } catch {
+        response = { result: m.content };
+      }
+      const part = { functionResponse: { name: m.name, response } };
+      const last = contents[contents.length - 1];
+      if (last?.role === 'user' && last.parts.every((p: any) => p.functionResponse)) last.parts.push(part);
+      else contents.push({ role: 'user', parts: [part] });
+    }
+  }
+  return contents;
+}
+
+function geminiHeaders(cfg: Pick<ProviderConfig, 'apiKey'>) {
+  return { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey };
+}
+
+async function* streamGemini(cfg: ProviderConfig, system: string, msgs: ChatMsg[], tools: ToolSpec[], signal?: AbortSignal): AsyncGenerator<StreamEvent> {
+  const res = await fetch(`${geminiBase(cfg.baseUrl)}/models/${encodeURIComponent(cfg.model)}:streamGenerateContent?alt=sse`, {
+    method: 'POST',
+    signal,
+    headers: geminiHeaders(cfg),
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: system }] },
+      contents: toGemini(msgs),
+      tools: [{ functionDeclarations: tools.map((t) => ({ name: t.name, description: t.description, parametersJsonSchema: t.parameters })) }],
+      toolConfig: { functionCallingConfig: { mode: 'AUTO' } },
+      generationConfig: { temperature: 0.4 },
+    }),
+  });
+  await failIfBad(res, cfg);
+  const calls: ToolCall[] = [];
+  let stop = 'STOP';
+  for await (const data of sseData(res)) {
+    let j: any;
+    try {
+      j = JSON.parse(data);
+    } catch {
+      continue;
+    }
+    if (j.error) {
+      const err = new Error(redact(j.error.message ?? JSON.stringify(j.error), cfg.apiKey));
+      (err as any).status = j.error.code;
+      throw err;
+    }
+    const cand = j.candidates?.[0];
+    if (!cand) continue;
+    for (const part of cand.content?.parts ?? []) {
+      if (part.thought) continue; // never surface internal reasoning
+      if (typeof part.text === 'string' && part.text) yield { type: 'text', delta: part.text };
+      if (part.functionCall?.name) {
+        const args = part.functionCall.args && typeof part.functionCall.args === 'object' ? part.functionCall.args : {};
+        calls.push({
+          id: part.functionCall.id ?? `call_${calls.length}_${crypto.randomUUID().slice(0, 8)}`,
+          name: part.functionCall.name,
+          args,
+          rawArgs: JSON.stringify(args),
+          ...(part.thoughtSignature ? { extra: { thoughtSignature: part.thoughtSignature } } : {}),
+        });
+      }
+    }
+    if (cand.finishReason) stop = cand.finishReason;
+  }
+  for (const call of calls) yield { type: 'tool_call', call };
+  yield { type: 'done', stopReason: stop };
+}
+
 /** Overloaded, rate-limited, temporarily failing or unknown model → worth trying another model. */
 export function isRetryable(e: unknown): boolean {
   const st = (e as any)?.status;
@@ -373,7 +467,9 @@ export function isRetryable(e: unknown): boolean {
 }
 
 export function streamChat(cfg: ProviderConfig, system: string, msgs: ChatMsg[], tools: ToolSpec[], signal?: AbortSignal) {
-  return cfg.protocol === 'anthropic' ? streamAnthropic(cfg, system, msgs, tools, signal) : streamOpenAI(cfg, system, msgs, tools, signal);
+  if (cfg.protocol === 'anthropic') return streamAnthropic(cfg, system, msgs, tools, signal);
+  if (cfg.protocol === 'gemini') return streamGemini(cfg, system, msgs, tools, signal);
+  return streamOpenAI(cfg, system, msgs, tools, signal);
 }
 
 /* ---------------------------------------------------------------------------
@@ -397,7 +493,15 @@ async function testOne(cfg: ProviderConfig): Promise<string> {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), 20_000);
   try {
-    if (cfg.protocol === 'anthropic') {
+    if (cfg.protocol === 'gemini') {
+      const res = await fetch(`${geminiBase(cfg.baseUrl)}/models/${encodeURIComponent(cfg.model)}:generateContent`, {
+        method: 'POST',
+        signal: ctrl.signal,
+        headers: geminiHeaders(cfg),
+        body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'Reply with: OK' }] }], generationConfig: { maxOutputTokens: 16 } }),
+      });
+      await failIfBad(res, cfg);
+    } else if (cfg.protocol === 'anthropic') {
       const res = await fetch(`${cfg.baseUrl}/messages`, {
         method: 'POST',
         signal: ctrl.signal,
@@ -424,6 +528,16 @@ async function testOne(cfg: ProviderConfig): Promise<string> {
 }
 
 export async function listModels(cfg: Omit<ProviderConfig, 'model'>): Promise<string[]> {
+  if (cfg.protocol === 'gemini') {
+    const res = await fetch(`${geminiBase(cfg.baseUrl)}/models?pageSize=1000`, { headers: geminiHeaders(cfg) });
+    await failIfBad(res, cfg as ProviderConfig);
+    const j: any = await res.json();
+    const ids: string[] = (j.models ?? [])
+      .filter((m: any) => !m.supportedGenerationMethods || m.supportedGenerationMethods.includes('generateContent'))
+      .map((m: any) => String(m.name ?? '').replace(/^models\//, ''))
+      .filter(Boolean);
+    return [...new Set(ids)].sort().slice(0, 300);
+  }
   const headers: Record<string, string> =
     cfg.protocol === 'anthropic' ? { 'x-api-key': cfg.apiKey, 'anthropic-version': '2023-06-01' } : { Authorization: `Bearer ${cfg.apiKey}` };
   const res = await fetch(`${cfg.baseUrl}/models${cfg.protocol === 'anthropic' ? '?limit=100' : ''}`, { headers });
