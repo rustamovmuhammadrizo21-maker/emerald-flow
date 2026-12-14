@@ -11,7 +11,7 @@
  * executed later by ai-actions after the user confirms in the UI.
  */
 import { authenticate, corsHeaders, errorResponse, HttpError, json } from '../_shared/http.ts';
-import { resolveProvider, streamChat, type ChatMsg, type ToolCall } from '../_shared/providers.ts';
+import { isRetryable, resolveProvider, streamChat, type ChatMsg, type ToolCall } from '../_shared/providers.ts';
 import { buildPreview, DESTRUCTIVE_TOOLS, pageContext, READ_TOOLS, runReadTool, TOOL_SPECS, validateArgs, type ToolCtx } from '../_shared/tools.ts';
 import { todayInTz, timeInTz } from '../_shared/stats-core.ts';
 import { redact } from '../_shared/crypto.ts';
@@ -132,12 +132,25 @@ Deno.serve(async (req) => {
         for (let round = 0; round < MAX_ROUNDS; round++) {
           const calls: ToolCall[] = [];
           let roundText = '';
-          for await (const ev of streamChat(cfg, system, msgs, TOOL_SPECS, req.signal)) {
-            if (ev.type === 'text') {
-              roundText += ev.delta;
-              assistantText += ev.delta;
-              send({ type: 'text', delta: ev.delta });
-            } else if (ev.type === 'tool_call') calls.push(ev.call);
+          // Stream one model turn; if the model is overloaded before it produced anything, fall back to the next model.
+          for (;;) {
+            try {
+              for await (const ev of streamChat(cfg, system, msgs, TOOL_SPECS, req.signal)) {
+                if (ev.type === 'text') {
+                  roundText += ev.delta;
+                  assistantText += ev.delta;
+                  send({ type: 'text', delta: ev.delta });
+                } else if (ev.type === 'tool_call') calls.push(ev.call);
+              }
+              break;
+            } catch (e) {
+              if (!roundText && !calls.length && isRetryable(e) && cfg.fallbacks?.length) {
+                console.warn(`[ai-chat] ${cfg.model} unavailable (${(e as any).status}), trying ${cfg.fallbacks[0]}`);
+                cfg.model = cfg.fallbacks.shift()!;
+                continue;
+              }
+              throw e;
+            }
           }
           if (!calls.length) break;
 

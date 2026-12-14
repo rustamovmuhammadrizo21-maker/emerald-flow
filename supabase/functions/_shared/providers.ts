@@ -30,6 +30,8 @@ export interface ProviderConfig {
   model: string;
   apiKey: string;
   source: 'user' | 'server';
+  /** Other models to try, in order, if this one is overloaded / unavailable. */
+  fallbacks?: string[];
 }
 
 export function validateBaseUrl(url: string): string {
@@ -75,7 +77,7 @@ export async function resolveProvider(admin: SupabaseClient, userId: string): Pr
  *   GEMINI_API_KEY | OPENAI_API_KEY | ANTHROPIC_API_KEY | AI_DEFAULT_API_KEY (+ AI_DEFAULT_PROVIDER)
  *   Optional: AI_DEFAULT_MODEL, AI_DEFAULT_BASE_URL
  * ------------------------------------------------------------------------ */
-export const NON_CHAT_MODEL = /(tts|embed|embedding|image|imagen|veo|audio|speech|whisper|transcri|dall-e|moderation|realtime|live|aqa|lyria|vision-only|computer-use)/i;
+export const NON_CHAT_MODEL = /(tts|embed|embedding|image|imagen|veo|audio|speech|whisper|transcri|dall-e|moderation|realtime|live|aqa|lyria|vision-only|computer-use|banana|genie|robotics|antigravity|deep-research|decision|customtools)/i;
 
 function serverKey(): { provider: string; apiKey: string } | null {
   const explicit = Deno.env.get('AI_DEFAULT_API_KEY');
@@ -87,14 +89,14 @@ function serverKey(): { provider: string; apiKey: string } | null {
   return null;
 }
 
-let pickedModel: { key: string; model: string; at: number } | null = null;
+let pickedModels: { key: string; models: string[]; at: number } | null = null;
 
-/** Choose the best text-chat model the key can use, preferring a stable "flash" model for Gemini. */
-async function autoPickModel(cfg: Omit<ProviderConfig, 'model'>): Promise<string> {
+/** Rank the text-chat models the key can use (best first), preferring stable "flash" models for Gemini. */
+async function autoPickModels(cfg: Omit<ProviderConfig, 'model'>): Promise<string[]> {
   const cacheKey = `${cfg.provider}|${cfg.baseUrl}`;
-  if (pickedModel && pickedModel.key === cacheKey && Date.now() - pickedModel.at < 6 * 3600_000) return pickedModel.model;
+  if (pickedModels && pickedModels.key === cacheKey && Date.now() - pickedModels.at < 6 * 3600_000) return pickedModels.models;
   const preset = PRESETS[cfg.provider] ?? PRESETS.custom;
-  let model = preset.defaultModel;
+  let models: string[] = [preset.defaultModel];
   try {
     const ids = (await listModels(cfg)).filter((m) => !NON_CHAT_MODEL.test(m));
     const version = (m: string) => Number((m.match(/(\d+(?:\.\d+)?)/) ?? [])[1] ?? 0);
@@ -109,13 +111,16 @@ async function autoPickModel(cfg: Omit<ProviderConfig, 'model'>): Promise<string
       if (/\d{3,}$|-\d{2}-\d{2}/.test(m)) sc -= 2; // dated snapshot: prefer the alias
       return sc;
     };
-    if (ids.includes(preset.defaultModel)) model = preset.defaultModel;
-    if (ids.length) model = [...ids].sort((a, b) => score(b) - score(a))[0];
+    if (ids.length) {
+      const ranked = [...ids].sort((a, b) => score(b) - score(a)).slice(0, 5);
+      for (const alias of ['gemini-flash-latest', preset.defaultModel]) if (ids.includes(alias) && !ranked.includes(alias)) ranked.push(alias);
+      models = ranked;
+    }
   } catch (e) {
     console.error('[ai] model auto-pick failed:', redact((e as Error).message, cfg.apiKey));
   }
-  pickedModel = { key: cacheKey, model, at: Date.now() };
-  return model;
+  pickedModels = { key: cacheKey, models, at: Date.now() };
+  return models;
 }
 
 export async function serverProvider(): Promise<ProviderConfig | null> {
@@ -124,8 +129,10 @@ export async function serverProvider(): Promise<ProviderConfig | null> {
   const preset = PRESETS[k.provider] ?? PRESETS.custom;
   const baseUrl = validateBaseUrl(Deno.env.get('AI_DEFAULT_BASE_URL') || preset.baseUrl);
   const base = { provider: k.provider, protocol: preset.protocol, baseUrl, apiKey: k.apiKey, source: 'server' as const };
-  const model = Deno.env.get('AI_DEFAULT_MODEL') || (await autoPickModel(base));
-  return { ...base, model };
+  const pinned = Deno.env.get('AI_DEFAULT_MODEL');
+  const ranked = await autoPickModels(base);
+  const model = pinned || ranked[0];
+  return { ...base, model, fallbacks: ranked.filter((m) => m !== model).slice(0, 5) };
 }
 
 /* ---------------------------------------------------------------------------
@@ -193,7 +200,9 @@ async function failIfBad(res: Response, cfg: ProviderConfig) {
     /* keep text */
   }
   const hint = res.status === 401 || res.status === 403 ? ' — check your API key' : res.status === 404 ? ' — check the model name and endpoint' : res.status === 429 ? ' — rate limit or quota exceeded' : '';
-  throw new Error(`${PRESETS[cfg.provider]?.label ?? cfg.provider} returned ${res.status}${hint}: ${redact(String(msg), cfg.apiKey)}`);
+  const err = new Error(`${PRESETS[cfg.provider]?.label ?? cfg.provider} returned ${res.status}${hint}: ${redact(String(msg), cfg.apiKey)}`);
+  (err as any).status = res.status;
+  throw err;
 }
 
 /* ---------------------------------------------------------------------------
@@ -336,6 +345,12 @@ async function* streamAnthropic(cfg: ProviderConfig, system: string, msgs: ChatM
   yield { type: 'done', stopReason: stop };
 }
 
+/** Overloaded, rate-limited, temporarily failing or unknown model → worth trying another model. */
+export function isRetryable(e: unknown): boolean {
+  const st = (e as any)?.status;
+  return [404, 408, 429, 500, 502, 503, 504].includes(st);
+}
+
 export function streamChat(cfg: ProviderConfig, system: string, msgs: ChatMsg[], tools: ToolSpec[], signal?: AbortSignal) {
   return cfg.protocol === 'anthropic' ? streamAnthropic(cfg, system, msgs, tools, signal) : streamOpenAI(cfg, system, msgs, tools, signal);
 }
@@ -344,6 +359,20 @@ export function streamChat(cfg: ProviderConfig, system: string, msgs: ChatMsg[],
  * Connection test + model listing
  * ------------------------------------------------------------------------ */
 export async function testConnection(cfg: ProviderConfig): Promise<string> {
+  const candidates = [cfg.model, ...(cfg.fallbacks ?? [])];
+  let lastErr: unknown;
+  for (const model of candidates) {
+    try {
+      return await testOne({ ...cfg, model });
+    } catch (e) {
+      lastErr = e;
+      if (!isRetryable(e)) throw e;
+    }
+  }
+  throw lastErr;
+}
+
+async function testOne(cfg: ProviderConfig): Promise<string> {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), 20_000);
   try {
