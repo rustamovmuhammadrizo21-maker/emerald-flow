@@ -80,6 +80,7 @@ export default function AuthPage({ mode }: { mode: Mode }) {
       <section className="relative hidden flex-col justify-between p-12 lg:flex">
         <Logo />
         <div className="max-w-md">
+          <emerald-logo size={132} aria-hidden className="-ml-3 mb-6 block" />
           <p className="eyebrow mb-4">Personal productivity, refined</p>
           <h2 className="font-display text-[40px] font-semibold leading-[1.1]">
             Less clutter.

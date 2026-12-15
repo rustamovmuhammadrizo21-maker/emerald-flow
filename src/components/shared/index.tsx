@@ -4,20 +4,15 @@ import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
+import './emerald-logo';
 
-export function Logo({ className, withText = true }: { className?: string; withText?: boolean }) {
+export function Logo({ className, withText = true, size = 34 }: { className?: string; withText?: boolean; size?: number }) {
   return (
     <span className={cn('inline-flex items-center gap-2.5', className)}>
-      <svg viewBox="0 0 32 32" className="size-8 shrink-0" aria-hidden>
-        <rect width="32" height="32" rx="9" fill="rgb(var(--emerald))" />
-        <path d="M16 6.5 24.5 16 16 25.5 7.5 16Z" fill="none" stroke="white" strokeWidth="1.6" strokeLinejoin="round" opacity=".55" />
-        <path d="M9.5 18.2c3.2-4.8 9.8-4.8 13 0" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" />
-        <path d="M11.5 14c2.6-2.8 6.4-2.8 9 0" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" opacity=".8" />
-        <circle cx="16" cy="20.6" r="1.6" fill="white" />
-      </svg>
+      <emerald-logo size={size} aria-hidden className="block shrink-0" />
       {withText && (
         <span className="font-display text-[17px] font-semibold leading-none tracking-tight text-ink">
-          Emerald <span className="text-emerald">Flow</span>
+          Emerald <span className="flow-sheen">Flow</span>
         </span>
       )}
     </span>

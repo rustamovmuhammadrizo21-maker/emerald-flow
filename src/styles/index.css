@@ -104,6 +104,21 @@
   .prose-chat strong { @apply font-semibold; }
 }
 
+/* "Flow" in the wordmark: emerald gradient with a slow light sweep, in step with the logo's shine. */
+.flow-sheen {
+  background: linear-gradient(100deg, rgb(var(--emerald-dark)) 0%, rgb(var(--emerald)) 35%, #A7F3D0 50%, rgb(var(--emerald)) 65%, rgb(var(--emerald-dark)) 100%);
+  background-size: 250% 100%;
+  background-position: 100% 0;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: flow-sheen 5s ease-in-out 1.2s infinite;
+}
+@keyframes flow-sheen {
+  0% { background-position: 100% 0; }
+  28%, 100% { background-position: 0% 0; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.001ms !important;
